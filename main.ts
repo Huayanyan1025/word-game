@@ -1,69 +1,111 @@
-// Word-chain game hand-in: assemble the submission folder for make.fun.
+// Wordfall Alchemy — hand-in runner.
 //
-// Running `node main.ts` (Node 22, standard library only) takes the two
-// folders that make up the entry — the playable game and its screenshots —
-// and lays them out in a fresh output folder next to a freshly computed
-// dossier.json. The dossier is built by the kit's own library, so the
-// scorer sees exactly the same summary we do.
-//
-// Output location: MAKEFUN_OUTPUT_DIR when set, otherwise ./out beside
-// this file. Nothing is fetched from the network and nothing outside the
-// repository is read.
+// When the grader (or anyone) runs `node main.ts`, this program gathers the
+// playable game and its screenshots into one output folder and leaves a
+// dossier.json there that describes exactly what was handed in. It uses only
+// the Node standard library, needs no network, and never touches the output
+// folder itself — it only ever clears and fills what is *inside* it, because
+// in the grading sandbox the output folder is a mount the runner may not
+// delete, rename or re-permission.
 
-import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-game.ts';
 
-// The dossier caps the bounty gate uses. They come from the kit's
-// gate.json: the text budget, at most four screenshots of at most
-// 256 KiB each, and the game tree limits (993 entries, 48 MiB total).
-const dossierLimits = {
+// The dossier limits the bounty gate publishes for this entry. They are the
+// same numbers the scorer uses, so a dossier written here and a dossier
+// written there agree byte for byte.
+const DOSSIER_LIMITS = {
   text_max_bytes: 163840,
   screenshots: { max: 4, max_bytes: 262144 },
   game_max_files: 993,
   game_max_bytes: 50331648,
 };
 
-// The two folders that belong in every hand-in, in the order we copy them.
-const handInFolders = ['game', 'screenshots'] as const;
+// The two trees every entry hands in, in the order they are laid down.
+const HAND_IN_TREES = ['game', 'screenshots'];
 
-// Where this file lives is the repository root; the output goes either
-// where the caller points it or into ./out under that root.
-const repoRoot = dirname(fileURLToPath(import.meta.url));
-const outRoot = process.env.MAKEFUN_OUTPUT_DIR
-  ? resolve(process.env.MAKEFUN_OUTPUT_DIR)
-  : join(repoRoot, 'out');
+// Where this file lives is where the repository root is.
+const REPO_ROOT = dirname(fileURLToPath(import.meta.url));
 
-// Empty a folder completely, then recreate it, so a stale file from an
-// earlier run can never leak into the new hand-in.
-function freshFolder(path: string): void {
-  if (existsSync(path)) rmSync(path, { recursive: true, force: true });
-  mkdirSync(path, { recursive: true });
+// The grader points here with MAKEFUN_OUTPUT_DIR; running by hand falls back
+// to an ./out folder next to this file.
+const OUTPUT_ROOT =
+  process.env.MAKEFUN_OUTPUT_DIR ?? join(REPO_ROOT, 'out');
+
+// Every file the grader reads must be world-readable, every directory
+// world-readable and enterable, so the runner sets those bits itself after
+// copying (a copy keeps the read-only bits of the source files).
+const FILE_BITS = 0o644;
+const DIR_BITS = 0o755;
+
+// Wipe a folder's contents without touching the folder itself. The grader
+// starts with an empty output folder on a mount point, and removing that
+// mount point fails outright, so this deletes each child entry and nothing
+// else — never the folder passed in.
+function clearContents(folder: string): void {
+  for (const child of readdirSync(folder)) {
+    rmSync(join(folder, child), { recursive: true, force: true });
+  }
 }
 
-// Copy one hand-in folder from the repository into the output folder,
-// keeping its whole tree (subfolders included) exactly as it stands.
-function mirrorTree(name: (typeof handInFolders)[number]): void {
-  cpSync(join(repoRoot, name), join(outRoot, name), { recursive: true });
+// Walk a tree and set the permissions the grader expects: 0755 on every
+// directory, 0644 on every file. The starting folder itself is left alone —
+// it belongs to the grader, not to this program.
+function relaxPermissions(folder: string): void {
+  for (const child of readdirSync(folder, { withFileTypes: true })) {
+    const childPath = join(folder, child.name);
+    if (child.isDirectory()) {
+      relaxPermissions(childPath);
+      chmodSync(childPath, DIR_BITS);
+    } else {
+      chmodSync(childPath, FILE_BITS);
+    }
+  }
 }
 
-// Ask the kit library to summarise the assembled output folder and
-// save that summary as dossier.json inside it.
-function writeDossierFile(): void {
-  const dossierBytes = buildDossier(outRoot, dossierLimits);
-  writeFileSync(join(outRoot, 'dossier.json'), dossierBytes);
+// Copy one named tree (game/ or screenshots/) from the repository into the
+// output folder, then fix the permissions on everything that was copied.
+function duplicateTree(name: string): void {
+  const from = join(REPO_ROOT, name);
+  const to = join(OUTPUT_ROOT, name);
+  cpSync(from, to, { recursive: true });
+  relaxPermissions(to);
+  chmodSync(to, DIR_BITS);
 }
 
-// Assemble the hand-in, in order: clear the output, mirror the two
-// folders, then write the dossier over the finished layout.
-function assemble(): void {
-  freshFolder(outRoot);
-  for (const name of handInFolders) mirrorTree(name);
-  writeDossierFile();
-  console.log(`hand-in ready: ${outRoot}`);
-  console.log(`folders copied: ${handInFolders.join(', ')}`);
-  console.log('dossier.json written');
+// Build the dossier for what now sits in the output folder and write it
+// there as a fresh, world-readable file.
+function emitDossier(): void {
+  const dossierPath = join(OUTPUT_ROOT, 'dossier.json');
+  writeFileSync(dossierPath, buildDossier(OUTPUT_ROOT, DOSSIER_LIMITS));
+  chmodSync(dossierPath, FILE_BITS);
 }
 
-assemble();
+// The whole hand-in, in order: make sure the output folder exists, empty
+// what is inside it, lay down the game and the screenshots, then write the
+// dossier that describes them.
+function handIn(): void {
+  mkdirSync(OUTPUT_ROOT, { recursive: true });
+  clearContents(OUTPUT_ROOT);
+  for (const tree of HAND_IN_TREES) {
+    if (!existsSync(join(REPO_ROOT, tree))) {
+      throw new Error(`hand-in is missing ${tree}/ in the repository`);
+    }
+    duplicateTree(tree);
+  }
+  emitDossier();
+  // A short, human-readable confirmation on stdout; the grader ignores it.
+  console.log(`hand-in written to ${OUTPUT_ROOT}`);
+}
+
+handIn();
